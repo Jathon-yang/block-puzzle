@@ -50,18 +50,43 @@
   function ref(value) {
     return weak ? new WeakRef(value) : { deref: function () { return value; } };
   }
+  function remove(a, ref) {
+    var i = a.indexOf(ref);
+    if (i >= 0) a.splice(i, 1);
+  }
+  function dequeue(s) {
+    if (s.queued) remove(due, s.cv);
+    if (s.waiting) remove(loose, s.cv);
+    s.waiting = s.queued = false;
+    cancel(s);
+  }
   function unpin(s) {
     if (weak || !s || !s.registered) return;
-    function drop(a) { var i = a.indexOf(s.cv); if (i >= 0) a.splice(i, 1); }
-    drop(all); drop(due); drop(loose); cancel(s);
-    pinned -= s.charge; s.registered = s.waiting = s.queued = false;
+    remove(all, s.cv); dequeue(s);
+    pinned -= s.charge; s.charge = 0; s.registered = false;
+  }
+  function release(cv) {
+    var s = cv && cv.__pic;
+    if (!s) return;
+    unpin(s); dequeue(s); forget(s);
+    if (weak) { remove(all, s.cv); s.removed = true; }
+    s.dirty = s.hard = s.important = false;
+    s.n = 0;
   }
   function register(s) {
-    if (weak || s.registered) return true;
+    if (weak) {
+      if (s.removed) { all.push(s.cv); s.removed = false; }
+      return true;
+    }
+    if (s.registered) return true;
     var cv = s.cv.deref(), area = cv.width * cv.height;
     if (!area || area > PIN_AREA) return false;
     while (all.length && (all.length >= MAX_PINS || pinned + area > PIN_AREA)) {
-      unpin(all[0].deref().__pic);
+      var i = 0;
+      while (i < all.length && all[i].deref().__pic.important) i++;
+      if (i === all.length) return false;
+      var old = all[i].deref().__pic;
+      unpin(old); forget(old); old.dirty = false;
     }
     s.charge = area; pinned += area; s.registered = true; all.push(s.cv);
     return true;
@@ -88,20 +113,23 @@
       s.edits = edits;
     } catch (e) {}
   }
-  function restoreEdits(s, cv) {
+  // Only merge complete post-draw patches. Never edit an earlier texture's ImageData.
+  function mergeEdits(s, cv) {
     if (!s.edits || !has(s) || s.w !== cv.width || s.h !== cv.height) return;
-    var c = s.c.deref();
-    if (!c) return;
-    // The base plus these patches describes the whole image. No other drawing
-    // commands can have intervened: touch() invalidates this list on every draw.
-    try {
-      put.call(c, pixels(s), 0, 0);
-      s.edits.forEach(function (p) { put.call(c, p.d, p.x, p.y); });
-    } catch (e) {}
+    var im = pixels(s);
+    if (s.shared) im = new ImageData(new Uint8ClampedArray(im.data), s.w, s.h);
+    s.edits.forEach(function (p) {
+      var a = p.d.data, n = p.d.width * 4;
+      for (var y = 0; y < p.d.height; y++)
+        im.data.set(a.subarray(y*n, y*n+n), ((y+p.y)*s.w+p.x)*4);
+    });
+    s.edits = null;
+    save(s, im, false);
   }
 
   function cancel(s) {
     if (partial && partial.s === s) partial = null;
+    if (audit && audit.s === s) audit = null;
     if (work && work.s === s) work = null;
   }
   function forget(s) {
@@ -158,20 +186,64 @@
     } catch (e) { return false; }
     return false;
   }
-  function wiped() { // 미리 칠해 둔 캔버스가 비었으면 그 사이에 GPU가 다시 켜진 것이다
-    if (read.call(probe, 9, 9, 1, 1).data[3]) return false;
-    fill.call(probe, 0, 0, 300, 300); return true;
+  // Read a clean snapshot in order without expanding an entire RLE image on resume.
+  // Each cursor belongs to one immutable version. Touch, release and resize invalidate it.
+  var audit = null;
+  function cursor(s) {
+    var im = s.shared || s.px;
+    return { s:s, row:0, src:im && new Uint32Array(im.data.buffer, im.data.byteOffset, im.data.length/4),
+      part:-1, index:0, left:0, literal:false, color:0 };
+  }
+  function differs(q, d) {
+    var s = q.s, v = new Uint32Array(d.data.buffer, d.data.byteOffset, d.data.length/4);
+    var at = q.row * s.w, i = 0, k, a, n, end;
+    while (i < v.length) {
+      if (q.src) {
+        if (q.src[at+i] !== v[i]) return true;
+        i++; continue;
+      }
+      k = Math.floor((at+i)/SLICE);
+      a = s.zip[k];
+      if (k !== q.part) {
+        q.part = k; q.left = q.index = 0;
+        if (a.length === Math.min(SLICE, s.w*s.h-k*SLICE)) { q.literal = true; q.left = a.length; }
+      }
+      if (!q.left) {
+        n = a[q.index++]; q.literal = n >= 0x80000000;
+        q.left = q.literal ? n-0x80000000 : n;
+        if (!q.literal) q.color = a[q.index++];
+      }
+      end = i + Math.min(q.left, v.length-i); q.left -= end-i;
+      while (i < end) if (v[i++] !== (q.literal ? a[q.index++] : q.color)) return true;
+    }
+    q.row += d.height;
+    return false;
+  }
+  function scan(q, cv, until) {
+    var s = q.s, c = s.c.deref();
+    if (!c || !has(s) || s.dirty || cv.width !== s.w || cv.height !== s.h) return true;
+    try {
+      do {
+        var rows = Math.min(s.h-q.row, Math.max(1, Math.floor(32768/s.w)));
+        if (differs(q, grab(s, cv, 0, q.row, s.w, rows))) {
+          q.recovered = pixels(s); put.call(c, q.recovered, 0, 0); return true;
+        }
+        if (q.row >= s.h) return true;
+      } while (!until || performance.now() < until);
+    } catch (e) { return true; }
+    return false;
+  }
+  function wiped() {
+    try {
+      if (read.call(probe, 9, 9, 1, 1).data[3]) return false;
+      fill.call(probe, 0, 0, 300, 300); return true;
+    } catch (e) { return false; }
   }
   function save(s, d, shared) {
     var at = painted(d.data);
-    if (at < 0 && s.edits) {
-      restoreEdits(s, s.cv.deref());
-      // The partial read was lost. Keep the intact base and edits for the next pass.
-      return;
-    }
     s.dirty = false; s.n++; s.busy = 0;
-    if (at < 0 && has(s) && !s.cleared && wiped()) { heal(); return; }
     forget(s);
+    // A completed transparent version supersedes all older versions.
     if (at < 0) return;
     s.at = (at - 3) / 4; s.w = d.width; s.h = d.height;
     s.marks = landmarks(d, s.at); s.born = beat;
@@ -183,25 +255,28 @@
   function take(cv) {
     var s = cv.__pic, d;
     if (!s || s.off || cv.width * cv.height > MAX) return null;
-    if (s.edits) restoreEdits(s, cv);
+    cancel(s);
+    if (s.edits) mergeEdits(s, cv);
     if (s.dirty || !has(s) || cv.width !== s.w || cv.height !== s.h) {
       d = read.call(cv.getContext('2d'), 0, 0, cv.width, cv.height);
       save(s, d, true);
       if (!has(s)) return d;
     }
-    // If reading during a reset recovered a previous backup, hand over the repaired data.
+    // Keep exactly one buffer after a successful handoff.
     d = pixels(s);
-    cancel(s); s.shared = d; s.zip = s.px = null;
+    dequeue(s); s.shared = d; s.zip = s.px = null;
     return d;
   }
-  // Small finished face textures can be lost before the first timer or first GPU upload.
-  function prime(cv) {
+  // Small finished textures can be lost before the first timer or first GPU upload.
+  function prime(cv, important) {
     var s = cv.__pic;
     if (!s || s.off || !s.dirty || cv.width * cv.height > 131072) return;
+    if (important) s.important = true;
     try { save(s, grab(s, cv, 0, 0, cv.width, cv.height), false); } catch (e) {}
   }
   function copyRows(s, cv, room, deadline) {
     var w = cv.width, h = cv.height, n = w * h, d, rows, used = 0;
+    if (s.edits) { mergeEdits(s, cv); return Math.min(room, n); }
     if (!w || !h || n > MAX || w > STEP) { forget(s); s.dirty = false; return 0; }
     try {
       if (n <= STEP) {
@@ -275,38 +350,47 @@
       }
       if (!work) break;
       if (work.s.px !== work.px || !work.s.cv.deref()) { work = null; continue; }
-      v = work.d.subarray(work.at, work.at + SLICE); z = pack(v) || v.slice();
-      work.out.push(z); work.size += z.length; work.at += SLICE; room -= Math.max(0.1, v.length / SLICE);
-      if (work.at < work.d.length) continue;
-      if (work.size < work.d.length * 0.75) { work.s.zip = work.out; work.s.px = null; } else work.s.hard = true;
-      work = null;
+      // A raw slice initially costs only a null marker. Copy it only if the entire
+      // image qualifies. Stop as soon as even perfect remaining slices cannot help.
+      if (work.at < work.d.length) {
+        v = work.d.subarray(work.at, work.at + SLICE); z = pack(v);
+        work.out.push(z); work.size += z ? z.length : v.length;
+        work.at += v.length; room -= Math.max(0.1, v.length / SLICE);
+        if (work.size + 2 * Math.ceil((work.d.length-work.at)/SLICE) >= work.d.length * 0.75) {
+          work.s.hard = true; work = null; continue;
+        }
+        if (work.at < work.d.length) continue;
+        work.next = 0;
+      }
+      while (work.next < work.out.length && work.out[work.next]) work.next++;
+      if (work.next < work.out.length) {
+        if (room <= 0 || performance.now() >= deadline) break;
+        i = work.next++;
+        work.out[i] = work.d.slice(i*SLICE, (i+1)*SLICE);
+        room -= 1; continue;
+      }
+      work.s.zip = work.out; work.s.px = null; work = null;
     }
     if (!due.length && !loose.length && !work) { clearInterval(timer); timer = 0; }
   }
-  function touch(s, kind) {
+  function touch(s) {
     s.edits = null;
-    if (!weak && !register(s)) { forget(s); return; }
+    if (!register(s)) { forget(s); s.dirty = false; return; }
     cancel(s);
-    if (!s.dirty) s.cleared = false;
-    if (kind === 'clearRect' || kind === 'reset') s.cleared = true;
     s.seen = beat; s.dirty = true;
     if (!s.queued) { s.queued = true; due.push(s.cv); }
     if (!timer) timer = setInterval(tick, 150);
   }
-  function repair(cv) {
-    var s = cv.__pic, c = s.c.deref();
-    if (!c || !has(s) || cv.width !== s.w || cv.height !== s.h) return;
-    try {
-      // Do not overlay a new drawing with an older picture. Explicit clears must stay clear.
-      if (s.dirty) {
-        if (s.edits) { restoreEdits(s, cv); return; }
-        if (s.cleared || painted(grab(s, cv, 0, 0, s.w, s.h).data) >= 0) return;
-      } else if (!damaged(s, cv)) return;
-      put.call(c, pixels(s), 0, 0);
-    } catch (e) {}
+  function repair(cv, until) {
+    var s = cv.__pic;
+    if (s.edits) mergeEdits(s, cv);
+    // Unknown dirty content may be newer than the backup. Never replay it.
+    if (!has(s) || s.dirty || cv.width !== s.w || cv.height !== s.h) return;
+    var q = cursor(s);
+    if (!scan(q, cv, until)) audit = q;
   }
   function heal() {
-    partial = null;
+    partial = audit = null;
     all = all.filter(function (r) {
       var cv = r.deref(); if (!cv) return false;
       repair(cv); return true;
@@ -320,9 +404,15 @@
     checking = 0;
     if (document.hidden) return;
     var stop = performance.now() + 3;
-    while (checkAt < all.length) {
-      var cv = all[checkAt++].deref();
-      if (cv && (!cv.__pic.dirty || cv.__pic.edits)) repair(cv);
+    while (audit || checkAt < all.length) {
+      var cv;
+      if (audit) {
+        cv = audit.s.cv.deref();
+        if (!cv || scan(audit, cv, stop)) audit = null;
+      } else {
+        cv = all[checkAt++].deref();
+        if (cv) repair(cv, stop);
+      }
       if (performance.now() >= stop) { checking = setTimeout(checkBatch, 16); break; }
     }
   }
@@ -331,7 +421,8 @@
     // Discard a partly read frame across a possible context change.
     partial = null;
     if (wiped()) { heal(); return; }
-    if (!checking) { checkAt = 0; checking = setTimeout(checkBatch, 0); }
+    audit = null; checkAt = 0;
+    if (!checking) checking = setTimeout(checkBatch, 0);
   }
 
 
@@ -343,41 +434,58 @@
     var c = o || this.isConnected ? open.apply(this, arguments) : open.call(this, type, CPU), a;
     if (!c) return c;
     a = c.getContextAttributes && c.getContextAttributes();
-    this.__pic = c.__pic = { cv: ref(this), c: ref(c), cpu: !!(a && a.willReadFrequently), px: null, zip: null, shared: null, marks: null, queued: false, waiting: false, cleared: false, at: 0, w: 0, h: 0, born: 0, n: 0, seen: 0, busy: 0, dirty: false, off: false, hard: false };
+    this.__pic = c.__pic = { cv: ref(this), c: ref(c), cpu: !!(a && a.willReadFrequently), px: null, zip: null, shared: null, marks: null, queued: false, waiting: false, important: false, at: 0, w: 0, h: 0, born: 0, n: 0, seen: 0, busy: 0, dirty: false, off: false, hard: false };
     if (weak) { all.push(this.__pic.cv); if (all.length % 200 === 0) all = all.filter(function (r) { return r.deref(); }); }
     return c;
   };
   ['fill', 'stroke', 'fillRect', 'strokeRect', 'clearRect', 'fillText', 'strokeText', 'drawImage', 'putImageData', 'reset'].forEach(function (k) {
     var f = P[k]; if (!f) return;
     P[k] = function () {
-      var s = this.__pic, edits;
+      var s = this.__pic, edits, result = f.apply(this, arguments);
       if (s && !s.off) {
-        if (k === 'fillRect' && has(s) && (!s.dirty || !s.cleared)) edits = s.dirty ? s.edits : [];
-        touch(s, k);
+        if (k === 'fillRect' && has(s)) edits = s.dirty ? s.edits : [];
+        touch(s);
+        if (edits && s.dirty) noteRect(s, this, arguments, edits);
+        if (!s.edits && s.dirty && has(s)) forget(s);
+        if (k === 'putImageData' && !this.canvas.isConnected && arguments.length === 3 &&
+            arguments[1] === 0 && arguments[2] === 0 && arguments[0].width === this.canvas.width &&
+            arguments[0].height === this.canvas.height && (!s.n || s.important)) prime(this.canvas);
       }
-      var result = f.apply(this, arguments);
-      if (edits) noteRect(s, this, arguments, edits);
       return result;
     };
   });
   ['width', 'height'].forEach(function (k) { // 크기를 새로 넣으면 캔버스가 비워진다
     var d = Object.getOwnPropertyDescriptor(E.prototype, k); if (!d || !d.set) return;
-    Object.defineProperty(E.prototype, k, { configurable: true, enumerable: d.enumerable, get: d.get, set: function (v) { d.set.call(this, v); if (this.__pic) { unpin(this.__pic); forget(this.__pic); this.__pic.hard = false; } } });
+    Object.defineProperty(E.prototype, k, { configurable: true, enumerable: d.enumerable, get: d.get, set: function (v) { d.set.call(this, v); if (this.__pic) release(this); } });
   });
   P.getImageData = function (x, y, w, h) {
     var s = this.__pic;
-    if (s && s.edits) restoreEdits(s, this.canvas);
-    if (arguments.length === 4 && has(s) && !s.dirty && !x && !y && w === s.w && h === s.h && damaged(s, this.canvas))
-      return s.zip ? pixels(s) : new ImageData(new Uint8ClampedArray(pixels(s).data), w, h);
-    return read.apply(this, arguments);
+    if (s && s.edits) mergeEdits(s, this.canvas);
+    var d = read.apply(this, arguments);
+    if (arguments.length === 4 && has(s) && !s.dirty && !x && !y && w === s.w && h === s.h &&
+        this.canvas.width === w && this.canvas.height === h && differs(cursor(s), d)) {
+      var good = pixels(s);
+      try { put.call(this, good, 0, 0); } catch (e) {}
+      return s.zip ? good : new ImageData(new Uint8ClampedArray(good.data), w, h);
+    }
+    return d;
   };
   [window.WebGLRenderingContext, window.WebGL2RenderingContext].forEach(function (G) {
     if (G) ['texImage2D', 'texSubImage2D'].forEach(function (k) {
       var f = G.prototype[k];
       G.prototype[k] = function () {
         var n = arguments.length - 1, cv = arguments[n], s = cv && cv.__pic;
-        if (s && s.edits) restoreEdits(s, cv);
-        if (has(s) && !s.dirty && damaged(s, cv)) arguments[n] = pixels(s);
+        if (s && s.edits) mergeEdits(s, cv);
+        if (has(s) && !s.dirty && cv.width === s.w && cv.height === s.h) {
+          // Frequently painted blade atlases use the fast check outside recovery.
+          if (s.important && !audit && !checking) {
+            if (damaged(s, cv)) arguments[n] = pixels(s);
+          } else {
+            var q = cursor(s);
+            scan(q, cv);
+            if (q.recovered) arguments[n] = q.recovered;
+          }
+        }
         return f.apply(this, arguments);
       };
     });
@@ -389,7 +497,12 @@
   document.addEventListener('visibilitychange', function () { if (document.hidden) { partial = null; flush(true); } else wake(); });
   setInterval(function () { if (!webgl) look(); }, 2500); // 아이폰은 2D 게임에 GPU가 다시 켜졌다고 알려 주지 않는다
   window.__pictures = { mode: weak ? 'weak' : 'bounded', heal: heal, flush: flush, pixels: pixels,
-    take: take, prime: prime, handedOff: function (cv) { if (!weak) unpin(cv.__pic); }, list: function () { return all.map(function (r) { return r.deref(); }).filter(Boolean); } };
+    take: take, prime: prime, release: release,
+    handedOff: function (cv) {
+      var s = cv && cv.__pic;
+      if (!s) return;
+      dequeue(s); unpin(s);
+    }, list: function () { return all.map(function (r) { return r.deref(); }).filter(Boolean); } };
 })();</script>
 <script>/* 한국에는 게임을 제공하지 않습니다. 내용은 /arcade/region.js 에 있습니다. */
 (function(){var k=/[?&](me|region)=/.test(location.search);
@@ -1491,12 +1604,21 @@ const V3 = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
 // Texture canvases live in CPU memory so a GPU restart cannot wipe them.
 function makeCanvas(w, h) { const c = document.createElement('canvas'); c.width = w; c.height = h; c.getContext('2d', { willReadFrequently: true }); return c; }
 function keepPixels(t) {
+  // Capture a completed small static texture even before its first upload.
+  if (t.image && t.image.getContext) window.__pictures?.prime?.(t.image);
+  // Do not capture the canvas in the listener. A texture may die before upload.
+  function pendingDispose() {
+    if (t.image && t.image.getContext) window.__pictures?.release?.(t.image);
+    t.removeEventListener('dispose', pendingDispose);
+  }
+  t.addEventListener('dispose', pendingDispose);
   t.onUpdate = () => {
     const c = t.image;
     if (!c || !c.getContext) { t.onUpdate = null; return; }
     try {
       t.image = window.__pictures?.take?.(c) || c.getContext('2d').getImageData(0, 0, c.width, c.height);
       window.__pictures?.handedOff(c);
+      t.removeEventListener('dispose', pendingDispose);
       t.onUpdate = null;
     } catch (e) { /* Leave the canvas available for the next upload. */ }
   };
@@ -1505,7 +1627,6 @@ function keepPixels(t) {
 let MAX_ANISO = 4;
 function canvasTex(w, h, draw, o = {}) {
   const c = makeCanvas(w, h); draw(c.getContext('2d'), w, h);
-  if (o.face) window.__pictures?.prime?.(c);
   const t = new THREE.CanvasTexture(c);
   if (o.repeat) t.wrapS = t.wrapT = THREE.RepeatWrapping;
   t.anisotropy = o.aniso || Math.min(4, MAX_ANISO);
@@ -2752,12 +2873,12 @@ const BAM = MILD ? (() => {
     if (!job && !queue.length) { if (tip) { tip.out += dt * 3.2; const W = stageEl.clientWidth, k = easeIn(clamp(tip.out)); hand(lerp(tip.x, W * 1.06, k), lerp(tip.y, tip.y + 60, k)); if (tip.out >= 1) { show(cur, false); tip = null; } } return; }
     ui(); if (!tip) tip = { x: stageEl.clientWidth * 1.02, y: stageEl.clientHeight * 0.5, out: 0 }; tip.out = 0;
     if (!job) {
-      const p = queue.shift(); if (!p.m || !p.m.face) return; const cv = makeCanvas(TW, TH), t = new THREE.CanvasTexture(cv); t.magFilter = THREE.NearestFilter; p.m.face.material = decal(t); p.m.face.visible = true;
+      const p = queue.shift(); if (!p.m || !p.m.face) return; const cv = makeCanvas(TW, TH), t = new THREE.CanvasTexture(cv); t.magFilter = THREE.NearestFilter; t.addEventListener('dispose', () => window.__pictures?.release?.(cv)); p.m.face.material = decal(t); p.m.face.visible = true;
       job = { p, cv, t, d: FACES.dabs(p.color % FACES.n), n: 0, k: 0, fx: tip.x, fy: tip.y, rate: 1 + queue.length * 0.12 };
     }
     const p = job.p, d = job.d; if (!p.m || !p.m.face) { job = null; return; } job.k += dt * job.rate; const at = i => { const B = faceBox(p), Q = B.Q, u = (d[i][0] + MX + 2) / TW, v = (d[i][1] + MY + 2) / TH; p.m.body.updateWorldMatrix(true, false); return px(p.m.body.localToWorld(V3(Q.L + Q.W * u - p.w / 2, TOP, Q.T + Q.H * v - p.h / 2))); };
     const go = 0.11, dur = 0.3; if (job.k < go) { const [x, y] = at(0), k = smoother(job.k / go); tip.x = lerp(job.fx, x, k); tip.y = lerp(job.fy, y, k); hand(tip.x, tip.y); return; }
-    const to = Math.min(d.length, Math.ceil(d.length * (job.k - go) / dur)); if (to > job.n) { for (let i = job.n; i < to; i++) if (d[i][4]) SND.bam && SND.bam.scrib(); dab(job.cv.getContext('2d'), d, job.n, to); job.n = to; job.t.needsUpdate = true; } const [x, y] = at(Math.max(0, to - 1)); tip.x = x; tip.y = y; hand(x, y);
+    const to = Math.min(d.length, Math.ceil(d.length * (job.k - go) / dur)); if (to > job.n) { for (let i = job.n; i < to; i++) if (d[i][4]) SND.bam && SND.bam.scrib(); dab(job.cv.getContext('2d'), d, job.n, to); job.n = to; window.__pictures?.prime(job.cv); job.t.needsUpdate = true; } const [x, y] = at(Math.max(0, to - 1)); tip.x = x; tip.y = y; hand(x, y);
     if (to >= d.length) { finish(p); job = null; }
   }
 
@@ -5233,7 +5354,7 @@ function drawSmears() {
   const cv=SMEAR.canvas;
   cv.getContext('2d').clearRect(0,0,cv.width,cv.height);
   for (const sm of SMEAR.list) paintPickup(sm,1,!!G.rescue);
-  window.__pictures?.prime(cv); SMEAR.tex.needsUpdate=true;
+  window.__pictures?.prime(cv, true); SMEAR.tex.needsUpdate=true;
   if (classicTool) drawClassicCoat();
 }
 function addSmear(ci,mark) {
@@ -5244,7 +5365,7 @@ function addSmear(ci,mark) {
 function wetContact(F,i,pressure) {
   if (!F.wet || F.wet.i!==i) {
     const cv=SMEAR.under, c=cv.getContext('2d');
-    c.clearRect(0,0,cv.width,cv.height); c.drawImage(SMEAR.canvas,0,0); window.__pictures?.prime(cv);
+    c.clearRect(0,0,cv.width,cv.height); c.drawImage(SMEAR.canvas,0,0); window.__pictures?.prime(cv, true);
     const s=hash32((F.p.texSeed||1)+G.clock*307+i*37+Math.floor(G.time*97))|0;
     F.wet={i,mark:{ci:F.color,s,ld:G.clock},rusty:F.kind==='rusty',start:F.t,from:0,to:0,at:F.t,amount:0,step:0};
   }
@@ -5262,7 +5383,7 @@ function spreadPickup(F,w) {
   w.step=step;
   const cv=SMEAR.canvas, c=cv.getContext('2d');
   c.clearRect(0,0,cv.width,cv.height); c.drawImage(SMEAR.under,0,0);
-  paintPickup(w.mark,w.amount,w.rusty); window.__pictures?.prime(cv); SMEAR.tex.needsUpdate=true;
+  paintPickup(w.mark,w.amount,w.rusty); window.__pictures?.prime(cv, true); SMEAR.tex.needsUpdate=true;
 }
 // Reusable, in the scissors' local frame. A film between the edges narrows
 // at the neck, parts, and pulls back to a bead on each side.
@@ -5418,7 +5539,7 @@ function drawClassicCoat() {
     }
   }
   c.globalAlpha = 1; c.clearRect(0, 0, w, 3); c.clearRect(0, h - 3, w, 3); c.clearRect(0, 0, 3, h); c.clearRect(w - 3, 0, 3, h); // clean border for the clamped edges
-  window.__pictures?.prime(OLD_COAT.canvas); OLD_COAT.tex.needsUpdate = true;
+  window.__pictures?.prime(OLD_COAT.canvas, true); OLD_COAT.tex.needsUpdate = true;
 }
 function buildClassicScissors() {
   const g = new THREE.Group();
@@ -10204,7 +10325,7 @@ const PaperDoor = (() => {
     return reduced.matches?0:Math.sin(Math.PI*glanceTime/2.5);
   }
   // Leave the current board on screen until the next board has actually drawn.
-  const destination='utopia.html?v=28&via=corner';
+  const destination='utopia.html?v=29&via=corner';
   let turning=null, hush=0;
   // On a slow line the page needs longer than the 20 seconds a turn may take. When a turn gives up, the
   // board comes back but the frame stays, unseen and parked, and goes on arriving; the corner lifts again
