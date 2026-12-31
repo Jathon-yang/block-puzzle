@@ -4677,10 +4677,13 @@ function binTapped(cx, cy) {
   if (ray.intersectObjects(G.pieces.filter(pickable).map(p => p.m.slab), false).length) return false;
   return ray.intersectObject(BIN.body, true).length > 0;
 }
-function canInput() { return !G.paused && (G.mode === 'play' || G.mode === 'dispose'); }
+// WebGL can report the loss before webglcontextlost is dispatched.
+function inputFrozen() { return lost || renderer.getContext().isContextLost(); }
+function canInput() { return !inputFrozen() && !G.paused && (G.mode === 'play' || G.mode === 'dispose'); }
 canvas.addEventListener('pointerdown', e => {
+  if (!canInput()) return;
   SND.unlock && SND.unlock();
-  if (!canInput() || G.hold || (e.button !== undefined && e.button > 0)) return;
+  if (G.hold || (e.button !== undefined && e.button > 0)) return;
   if (G.dropping) return;
   // A tap on a closed bin must not remove a selected piece or trigger a nearby rack pick.
   if (G.mode === 'play' && !G.rescue && (!binStage || G.level < BIN_UNLOCK_LEVEL)
@@ -4828,6 +4831,7 @@ function dragTo(cx, cy) {
   if (G.rescue) rescueWarn(p, raw, false); // the broken squares under it light up, even when it would slide over to a place next to them
 }
 function endDrag(cx, cy, cancelled) {
+  cancelled = cancelled || inputFrozen();
   const h = G.hold;
   if (!cancelled && h.moved && (cx !== h.lastX || cy !== h.lastY)) dragTo(cx, cy);
   G.hold = null; const p = h.p;
@@ -5238,6 +5242,7 @@ function cutPointerMove(e) {
   s.seam = seam; drawTrail(s);
 }
 function cutPointerUp(e, cancelled) {
+  cancelled = cancelled || inputFrozen();
   const c = G.cut, s = c.stroke; if (!s || s.pid !== e.pointerId) return; c.stroke = null;
   try { canvas.releasePointerCapture(e.pointerId); } catch (er) { }
   const moved = Math.hypot(e.clientX - s.sx, e.clientY - s.sy);
@@ -5971,6 +5976,7 @@ function binLanding(p, k, pose, pts = pieceSamples(p, k, pose.q)) {
   return { k, pose, pts, y };
 }
 function startDrop(p) {
+  if (inputFrozen()) return;
   const k = p.sc / BIN.scale * BIN_SHRINK;
   const { pose, pts, y } = binLanding(p, k, choosePose(p, k));
   remembers(p); p.state = 'drop'; p.pos = null; setMood(p, 'fall'); p.look = null;
@@ -10053,7 +10059,30 @@ function releaseLostBindings() {
   release(envRT);
 }
 
-canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); lost = true; SND.suspend(); releaseLostBindings(); setTimeout(() => { if (lost && !document.hidden) showReload(); }, 3000); });
+// Block actions that change the board, including keyboard-activated buttons.
+// Keep reload, navigation and the sound setting accessible.
+document.addEventListener('click', e => {
+  if (!inputFrozen() || !e.target.closest?.('button') || e.target.closest('#reload, #soundBtn')) return;
+  if (!e.target.closest('main, .dialog, #skipKiln')) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+}, true);
+canvas.addEventListener('webglcontextlost', e => {
+  e.preventDefault();
+  lost = true;
+  SND.suspend();
+  // Only cancel uncommitted gestures. A drop already in flight owns its save.
+  const h = G.hold, stroke = G.cut?.stroke, tap = BINW?.tap;
+  if (h) endDrag(h.lastX, h.lastY, true);
+  if (stroke) cutPointerUp({ pointerId: stroke.pid, clientX: stroke.sx, clientY: stroke.sy }, true);
+  if (tap) {
+    BINW.tap = null;
+    BINW.ask?.classList.remove('pressed');
+    try { canvas.releasePointerCapture(tap.id); } catch (_) {}
+  }
+  releaseLostBindings();
+  setTimeout(() => { if (lost && !document.hidden) showReload(); }, 3000);
+});
 canvas.addEventListener('webglcontextrestored', () => {
   lost = false; hideReload();
   const lostEnv = ENV; envRT = null;
